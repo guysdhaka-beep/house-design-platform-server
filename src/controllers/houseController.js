@@ -472,6 +472,7 @@ exports.getAllHouses = async (req, res) => {
 // GET RELATED HOUSES
 // ==========================================
 
+
 exports.getRelatedHouses = async (req, res) => {
   try {
     const id = Number(req.params.id);
@@ -483,6 +484,22 @@ exports.getRelatedHouses = async (req, res) => {
       });
     }
 
+    // Supported page variants
+    const variants = {
+      "3d": 0,
+      "2d": 1,
+      video: 2,
+      estimate: 3,
+    };
+
+    const requestedVariant = String(
+      req.query.variant || "3d"
+    ).toLowerCase();
+
+    const variantIndex =
+      variants[requestedVariant] ?? variants["3d"];
+
+    // Current house
     const currentHouse = await prisma.house.findUnique({
       where: { id },
       select: {
@@ -533,39 +550,87 @@ exports.getRelatedHouses = async (req, res) => {
       },
     };
 
-    const [sameType, latestOtherTypes] = await Promise.all([
-      prisma.house.findMany({
-        where: {
-          houseType: currentHouse.houseType,
-          id: {
-            not: id,
-          },
-        },
+    // Get rotated houses without repeating the same
+    // latest houses on every post and page.
+    const getRotatedHouses = async (
+      where,
+      take,
+      rotationSeed
+    ) => {
+      const total = await prisma.house.count({
+        where,
+      });
+
+      if (total === 0) return [];
+
+      const offset = rotationSeed % total;
+
+      const firstTake = Math.min(
+        take,
+        total - offset
+      );
+
+      const firstBatch = await prisma.house.findMany({
+        where,
         orderBy: {
           id: "desc",
         },
-        take: 6,
+        skip: offset,
+        take: firstTake,
         select: houseSelect,
-      }),
+      });
 
-      Promise.all(
-        otherTypes.map((houseType) =>
-          prisma.house.findFirst({
-            where: {
-              houseType,
-            },
-            orderBy: {
-              id: "desc",
-            },
-            select: houseSelect,
-          })
-        )
-      ),
-    ]);
+      const remaining = Math.min(
+        take - firstBatch.length,
+        offset
+      );
+
+      if (remaining <= 0) {
+        return firstBatch;
+      }
+
+      const secondBatch = await prisma.house.findMany({
+        where,
+        orderBy: {
+          id: "desc",
+        },
+        take: remaining,
+        select: houseSelect,
+      });
+
+      return [...firstBatch, ...secondBatch];
+    };
+
+    // Different posts and page types get different
+    // deterministic rotation positions.
+    const rotationSeed =
+      id * 7 + variantIndex * 11;
+
+    const [sameType, otherTypeResults] =
+      await Promise.all([
+        getRotatedHouses(
+          {
+            houseType: currentHouse.houseType,
+            id: { not: id },
+          },
+          5,
+          rotationSeed
+        ),
+
+        Promise.all(
+          otherTypes.map((houseType, index) =>
+            getRotatedHouses(
+              { houseType },
+              1,
+              rotationSeed + (index + 1) * 13
+            )
+          )
+        ),
+      ]);
 
     const houses = [
       ...sameType,
-      ...latestOtherTypes.filter(Boolean),
+      ...otherTypeResults.flat(),
     ];
 
     res.setHeader(
@@ -575,6 +640,7 @@ exports.getRelatedHouses = async (req, res) => {
 
     return res.status(200).json({
       success: true,
+      variant: requestedVariant,
       houses,
     });
   } catch (error) {
@@ -586,6 +652,7 @@ exports.getRelatedHouses = async (req, res) => {
     });
   }
 };
+
 
 // ==========================================
 // GET SINGLE HOUSE
